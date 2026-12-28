@@ -1,0 +1,12 @@
+id = "btw-desktop"
+name = "BTW Side Sessions"
+version = "0.2.0"
+contract = "1.22"
+description = "Temporary side conversations: full or fast fork, merge back, stop, and selection quotes."
+entry = "init.js"
+license = "MIT"
+capabilities = ["server-write"]
+
+[[stores]]
+name = "sessions"
+scope = "global"
