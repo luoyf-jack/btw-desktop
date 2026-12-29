@@ -61,21 +61,6 @@ module.exports = plugin.defineWindow((ctx) => {
   let sideQuoteBusy = false;
   let disposed = false;
 
-  // Side-session TPS tracker: the TPS statistics badge only renders the routed
-  // session's header, so the forked/child session is tracked here for the BTW panel.
-  const TPS_WINDOW_MS = 2000;
-  const TPS_MAX_WINDOW_MS = 5000;
-  const TPS_MIN_SPAN_MS = 350;
-  const TPS_MIN_AVG_SPAN_MS = 500;
-  const TPS_MIN_AVG_DELTAS = 3;
-  const TPS_LONG_WAIT_MS = 10000;
-  const TPS_MIN_FALLBACK_MS = 250;
-  const TPS_DEFAULT_RATIO = 4;
-  const TPS_RATIO_MIN = 0.5;
-  const TPS_RATIO_MAX = 12;
-  const tpsStates = new Map();
-  let tpsTick = null;
-
   // Selection popover (only active when the host exposes DOM selection APIs; message menu is the fallback).
   let selectionListenersAttached = false;
   let selectionTimer = null;
@@ -709,11 +694,7 @@ module.exports = plugin.defineWindow((ctx) => {
         else scheduleLoad(existing.childID);
         return true;
       }
-      if (cache.childID === existing.childID) {
-        tpsForget(existing.childID);
-        tpsCancelTick();
-        cache = emptyCache();
-      }
+      if (cache.childID === existing.childID) cache = emptyCache();
       putState(sessionID, null);
     }
 
@@ -795,11 +776,7 @@ module.exports = plugin.defineWindow((ctx) => {
         else scheduleLoad(existing.childID);
         return true;
       }
-      if (cache.childID === existing.childID) {
-        tpsForget(existing.childID);
-        tpsCancelTick();
-        cache = emptyCache();
-      }
+      if (cache.childID === existing.childID) cache = emptyCache();
       putState(sessionID, null);
     }
 
@@ -934,7 +911,6 @@ module.exports = plugin.defineWindow((ctx) => {
 
     try { await api("DELETE", `/api/session/${Server.EncodeUri(state.childID)}`); } catch (e) { }
     busyChildren.delete(state.childID);
-    tpsForget(state.childID);
     quotes = [];
     if (cache.childID === state.childID) cache = emptyCache();
     putState(sessionID, null);
@@ -1102,8 +1078,6 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   function clearStale(sessionID) {
-    tpsForget(cache.childID);
-    tpsCancelTick();
     cache = emptyCache();
     putState(sessionID, null);
     changed.Fire();
@@ -1125,386 +1099,11 @@ module.exports = plugin.defineWindow((ctx) => {
     else toastSuccess(body);
   }
 
-  function tpsClamp(value, min, max) {
-    return Math.min(max, Math.max(min, value));
-  }
-
-  function tpsFormatRate(value) {
-    if (!Number.isFinite(value) || value <= 0) return "0";
-    if (value >= 9.95) return String(Math.round(value));
-    return value.toFixed(1);
-  }
-
-  function tpsFormatTokens(value) {
-    if (!Number.isFinite(value) || value <= 0) return "0";
-    const rounded = Math.round(value);
-    if (rounded >= 1000000000) return `${Math.round(rounded / 1000000000)}B`;
-    if (rounded >= 1000000) return `${Math.round(rounded / 1000000)}M`;
-    if (rounded >= 10000) return `${Math.round(rounded / 1000)}k`;
-    return String(rounded);
-  }
-
-  function tpsFormatSeconds(ms) {
-    if (!Number.isFinite(ms) || ms <= 0) return "0s";
-    const rounded = Math.round(ms);
-    if (rounded < 1000) return `${rounded}ms`;
-    if (rounded < 9950) return `${(rounded / 1000).toFixed(1)}s`;
-    return `${Math.round(rounded / 1000)}s`;
-  }
-
-  function tpsNewLive(ratio, stepID) {
-    return {
-      stepID: stepID || "",
-      startedAt: 0,
-      firstOutputAt: 0,
-      firstTextAt: 0,
-      firstCountedAt: 0,
-      lastDeltaAt: 0,
-      lastActivityAt: 0,
-      streamedAt: 0,
-      sawReasoningOutput: false,
-      countedDeltas: 0,
-      stepChars: 0,
-      toolChars: 0,
-      samples: [],
-      ratio: ratio || TPS_DEFAULT_RATIO,
-    };
-  }
-
-  function tpsNewState() {
-    return {
-      ratio: TPS_DEFAULT_RATIO,
-      live: tpsNewLive(TPS_DEFAULT_RATIO),
-      last: null,
-      stepsByMessage: {},
-      totals: { steps: 0, tokens: 0, genMs: 0, ttftMs: 0, ttftCount: 0 },
-      running: false,
-    };
-  }
-
-  function tpsStateFor(childID) {
-    let state = tpsStates.get(childID);
-    if (!state) {
-      state = tpsNewState();
-      tpsStates.set(childID, state);
-    }
-    return state;
-  }
-
-  function tpsForget(childID) {
-    if (!childID) return;
-    tpsStates.delete(childID);
-  }
-
-  function tpsCancelTick() {
-    if (tpsTick) {
-      cancelDeferred(tpsTick);
-      tpsTick = null;
-    }
-  }
-
-  function tpsScheduleTick() {
-    if (tpsTick || disposed) return;
-    const run = () => {
-      tpsTick = null;
-      if (disposed) return;
-      const childID = cache.childID;
-      const state = childID ? tpsStates.get(childID) : null;
-      if (state && state.running) {
-        changed.Fire();
-        tpsScheduleTick();
-      }
-    };
-    tpsTick = defer(run, 250);
-  }
-
-  function tpsEventTime(event) {
-    return event && Number(event.created) > 0 ? Number(event.created) : Date.now();
-  }
-
-  function tpsBegin(childID, data, event) {
-    const state = tpsStateFor(childID);
-    const started = data && Number(data.started) > 0 ? Number(data.started) : tpsEventTime(event);
-    state.live = tpsNewLive(state.ratio, data && data.assistantMessageID ? String(data.assistantMessageID) : "");
-    state.live.startedAt = started;
-    state.running = true;
-    tpsScheduleTick();
-  }
-
-  function tpsMarkFirstOutput(live, time) {
-    if (!live.firstOutputAt) live.firstOutputAt = time;
-  }
-
-  function tpsPush(childID, data, event, kind) {
-    const delta = data && typeof data.delta === "string" ? data.delta : "";
-    if (!delta) return;
-    const state = tpsStateFor(childID);
-    const live = state.live;
-    const time = tpsEventTime(event);
-    if (!live.startedAt) live.startedAt = time;
-    tpsMarkFirstOutput(live, time);
-    if (!live.firstTextAt) live.firstTextAt = time;
-    if (!live.firstCountedAt) live.firstCountedAt = time;
-    live.lastDeltaAt = time;
-    live.lastActivityAt = Math.max(live.lastActivityAt, time);
-    live.countedDeltas += 1;
-    live.stepChars += delta.length;
-    if (kind === "reasoning") live.sawReasoningOutput = true;
-    live.samples.push({ at: time, chars: delta.length, kind });
-    const cutoff = time - TPS_MAX_WINDOW_MS;
-    while (live.samples.length > 0 && live.samples[0].at < cutoff) live.samples.shift();
-    state.running = true;
-    tpsScheduleTick();
-  }
-
-  function tpsToolInputStart(childID, data, event) {
-    const state = tpsStateFor(childID);
-    const live = state.live;
-    const time = tpsEventTime(event);
-    if (!live.startedAt) live.startedAt = time;
-    tpsMarkFirstOutput(live, time);
-    if (!live.firstCountedAt) live.firstCountedAt = time;
-    live.lastActivityAt = Math.max(live.lastActivityAt, time);
-    state.running = true;
-  }
-
-  function tpsToolInputEnd(childID, data, event) {
-    const state = tpsStateFor(childID);
-    const live = state.live;
-    const time = tpsEventTime(event);
-    if (!live.startedAt) live.startedAt = time;
-    tpsMarkFirstOutput(live, time);
-    if (!live.firstCountedAt) live.firstCountedAt = time;
-    live.lastActivityAt = Math.max(live.lastActivityAt, time);
-    live.toolChars += data && typeof data.text === "string" ? data.text.length : 0;
-  }
-
-  function tpsStreamed(childID, event) {
-    const state = tpsStates.get(childID);
-    if (!state) return;
-    state.live.streamedAt = tpsEventTime(event);
-  }
-
-  function tpsFinish(childID, data, event) {
-    const state = tpsStateFor(childID);
-    const live = state.live;
-    const tokens = data && data.tokens && typeof data.tokens === "object" ? data.tokens : null;
-    const outputTokens = tokens && Number.isFinite(tokens.output) ? Math.max(0, tokens.output) : 0;
-    const reasoningTokens = tokens && Number.isFinite(tokens.reasoning) ? Math.max(0, tokens.reasoning) : 0;
-    const produced = outputTokens + reasoningTokens;
-    const end = tpsEventTime(event);
-    const streamedEnd = live.streamedAt >= live.startedAt ? live.streamedAt : 0;
-    const stepEnd = streamedEnd > 0 ? Math.min(end, streamedEnd) : end;
-    const stepID = data && data.assistantMessageID ? String(data.assistantMessageID) : "";
-    const valid = live.startedAt > 0 && live.startedAt <= end && (!live.stepID || !stepID || live.stepID === stepID);
-    let ratio = live.ratio;
-
-    if (valid && produced > 0) {
-      const hiddenReasoning = reasoningTokens > 0 && !live.sawReasoningOutput;
-      const ignoredReasoning = hiddenReasoning;
-      const timingStart = live.firstCountedAt > 0 ? live.firstCountedAt : live.firstOutputAt;
-      const observedEnd = streamedEnd > 0 ? Math.max(streamedEnd, live.lastDeltaAt) : Math.max(live.lastActivityAt, live.lastDeltaAt);
-      const observedSpan = timingStart > 0 && observedEnd >= timingStart ? observedEnd - timingStart : 0;
-      const reliable = !ignoredReasoning && live.countedDeltas >= TPS_MIN_AVG_DELTAS && observedSpan >= TPS_MIN_AVG_SPAN_MS;
-      const invisible = live.startedAt > 0 && live.firstOutputAt === 0;
-      const waitMs = invisible
-        ? Math.max(0, (streamedEnd > 0 ? streamedEnd : end) - live.startedAt)
-        : live.firstOutputAt > 0 ? Math.max(0, live.firstOutputAt - live.startedAt) : 0;
-      const longWait = waitMs > TPS_LONG_WAIT_MS;
-      let genMs;
-      if (reliable) {
-        genMs = Math.max(1, observedEnd - Math.max(live.startedAt, timingStart));
-      } else {
-        const from = timingStart > 0 ? timingStart : live.firstOutputAt > 0 ? live.firstOutputAt : live.startedAt;
-        const span = observedEnd > from ? observedEnd - from : 0;
-        genMs = !invisible && from > 0
-          ? Math.max(TPS_MIN_FALLBACK_MS, span)
-          : Math.max(1, (streamedEnd > 0 ? streamedEnd : end) - live.startedAt);
-      }
-      const rate = produced / (Math.max(1, genMs) / 1000);
-      const ttftMs = live.firstTextAt > 0 ? Math.max(0, live.firstTextAt - live.startedAt) : undefined;
-      const step = {
-        id: stepID || live.stepID,
-        tokens: produced,
-        outputTokens,
-        reasoningTokens,
-        rate,
-        genMs,
-        waitMs,
-        ttftMs,
-        approx: !reliable || invisible || longWait,
-        longWait,
-        at: stepEnd,
-      };
-      state.last = step;
-      if (step.id) state.stepsByMessage[step.id] = step;
-      state.totals.steps += 1;
-      state.totals.tokens += produced;
-      state.totals.genMs += genMs;
-      if (ttftMs !== undefined) {
-        state.totals.ttftMs += ttftMs;
-        state.totals.ttftCount += 1;
-      }
-      const chars = live.stepChars + live.toolChars;
-      if (chars >= 32 && !ignoredReasoning && produced > 0) {
-        const sample = tpsClamp(chars / produced, TPS_RATIO_MIN, TPS_RATIO_MAX);
-        ratio = tpsClamp(live.ratio * 0.5 + sample * 0.5, TPS_RATIO_MIN, TPS_RATIO_MAX);
-      }
-    }
-
-    state.ratio = ratio;
-    state.live = tpsNewLive(ratio);
-    state.running = false;
-  }
-
-  function tpsResetLive(childID) {
-    const state = tpsStates.get(childID);
-    if (!state) return;
-    state.live = tpsNewLive(state.ratio);
-    state.running = false;
-  }
-
-  function handleTpsEvent(event) {
-    if (!event || typeof event.type !== "string" || event.type.indexOf("session.") !== 0) return;
-    const sessionID = eventSessionID(event);
-    if (!sessionID || !cache.childID || sessionID !== cache.childID) return;
-    const data = event.data && typeof event.data === "object" ? event.data : {};
-    switch (event.type) {
-      case "session.step.started":
-        tpsBegin(sessionID, data, event);
-        break;
-      case "session.text.delta":
-        tpsPush(sessionID, data, event, "text");
-        break;
-      case "session.reasoning.delta":
-        tpsPush(sessionID, data, event, "reasoning");
-        break;
-      case "session.tool.input.started":
-        tpsToolInputStart(sessionID, data, event);
-        break;
-      case "session.tool.input.ended":
-        tpsToolInputEnd(sessionID, data, event);
-        break;
-      case "session.step.streamed":
-        tpsStreamed(sessionID, event);
-        break;
-      case "session.step.ended":
-        tpsFinish(sessionID, data, event);
-        break;
-      case "session.step.failed":
-      case "session.retry.scheduled":
-      case "session.idle":
-        tpsResetLive(sessionID);
-        break;
-      case "session.deleted":
-        tpsForget(sessionID);
-        break;
-      default:
-        break;
-    }
-  }
-
-  function tpsLiveRate(live, now) {
-    if (!live.firstCountedAt) return undefined;
-    const from = Math.max(live.firstCountedAt, now - TPS_WINDOW_MS);
-    let chars = 0;
-    let count = 0;
-    for (const sample of live.samples) {
-      if (sample.at >= from) {
-        chars += sample.chars;
-        count += 1;
-      }
-    }
-    if (count === 0) return undefined;
-    const span = Math.max(TPS_MIN_SPAN_MS, now - from) / 1000;
-    return chars / (live.ratio || TPS_DEFAULT_RATIO) / span;
-  }
-
-  function tpsSnapshot(childID) {
-    const state = childID ? tpsStates.get(childID) : null;
-    if (!state) return null;
-    const running = state.running;
-    const liveRate = running ? tpsLiveRate(state.live, Math.max(Date.now(), state.live.lastDeltaAt || 0)) : undefined;
-    const liveTokens = running ? (state.live.stepChars + state.live.toolChars) / (state.live.ratio || TPS_DEFAULT_RATIO) : 0;
-    const totals = state.totals;
-    const avg = totals.steps > 0 && totals.genMs > 0 ? totals.tokens / (totals.genMs / 1000) : undefined;
-    if (!state.last && !running && avg === undefined) return null;
-    return { running, liveRate, liveTokens, last: state.last, totals, avg };
-  }
-
-  function tpsNode(childID, busy) {
-    const snap = tpsSnapshot(childID);
-    if (!snap) return null;
-    const parts = [];
-    if (snap.liveRate !== undefined) {
-      parts.push(ui.text(`~${tpsFormatRate(snap.liveRate)} tok/s`, {
-        key: "btw-tps-live",
-        size: 11,
-        weight: "semibold",
-        color: "status-success",
-        tabular: true,
-        noWrap: true,
-        help: "侧会话实时 TPS：按文本/推理 delta 的 2 秒滑动窗口估算",
-      }));
-      if (snap.liveTokens > 0) {
-        parts.push(ui.text(`已输出 ~${tpsFormatTokens(snap.liveTokens)} tok`, {
-          key: "btw-tps-live-tokens",
-          size: 11,
-          color: "text-weak",
-          tabular: true,
-          noWrap: true,
-        }));
-      }
-    } else if (busy || snap.running) {
-      parts.push(ui.text("等待输出…", { key: "btw-tps-wait", size: 11, color: "text-weak", noWrap: true }));
-    }
-    if (snap.last) {
-      parts.push(ui.text(`${snap.last.approx ? "~" : ""}${tpsFormatRate(snap.last.rate)} avg`, {
-        key: "btw-tps-last",
-        size: 11,
-        color: "text-weak",
-        tabular: true,
-        noWrap: true,
-        help: `上一轮输出 ${tpsFormatTokens(snap.last.tokens)} tok，生成 ${tpsFormatSeconds(snap.last.genMs)}，首 token ${snap.last.ttftMs !== undefined ? tpsFormatSeconds(snap.last.ttftMs) : "未知"}`,
-      }));
-    }
-    if (snap.avg !== undefined) {
-      parts.push(ui.text(`会话 ${snap.avg >= 9.95 ? tpsFormatRate(snap.avg) : `~${tpsFormatRate(snap.avg)}`} avg`, {
-        key: "btw-tps-avg",
-        size: 11,
-        color: "text-weak",
-        tabular: true,
-        noWrap: true,
-        help: "侧会话所有已完成步骤的平均 TPS（按生成时间加权）",
-      }));
-    }
-    if (!parts.length) return null;
-    const children = [ui.text("TPS", { key: "btw-tps-label", size: 11, weight: "semibold", color: "accent" })];
-    parts.forEach((part, index) => {
-      if (index > 0) children.push(ui.text("·", { key: `btw-tps-sep-${index}`, size: 11, color: "text-weaker" }));
-      children.push(part);
-    });
-    return ui.row({ key: "btw-tps", w: "full", gap: 4, align: "center", wrap: true, px: 12, py: 0 }, children);
-  }
-
   function messageNode(message, index) {
     const user = roleOf(message) === "user";
     const text = textOf(message).trim();
-    const id = idOf(message);
-    const tpsState = cache.childID ? tpsStates.get(cache.childID) : null;
-    const step = id && tpsState ? tpsState.stepsByMessage[id] : null;
-    const label = ui.row({ gap: 6, align: "center", wrap: true }, [
+    return ui.col({ key: idOf(message) || `msg-${index}`, w: "full", gap: 4, px: 10, py: 8, radius: 8, fill: user ? "surface-hover" : undefined }, [
       ui.text(user ? "你" : "助手", { size: 11, weight: "semibold", color: user ? "accent" : "text-weak" }),
-      step ? ui.text(`${step.approx ? "~" : ""}${tpsFormatRate(step.rate)} tok/s`, {
-        key: `btw-msg-tps-${id}`,
-        size: 10,
-        color: "text-weak",
-        tabular: true,
-        help: `本轮输出 ${tpsFormatTokens(step.tokens)} tok，生成 ${tpsFormatSeconds(step.genMs)}，首 token ${step.ttftMs !== undefined ? tpsFormatSeconds(step.ttftMs) : "未知"}`,
-      }) : null,
-    ]);
-    return ui.col({ key: id || `msg-${index}`, w: "full", gap: 4, px: 10, py: 8, radius: 8, fill: user ? "surface-hover" : undefined }, [
-      label,
       text
         ? ui.markdown({ source: text, w: "full", selectable: true })
         : ui.text("（这条消息没有可显示的文本内容）", { size: 12, color: "text-weaker" }),
@@ -1560,14 +1159,9 @@ module.exports = plugin.defineWindow((ctx) => {
     ));
   }
 
-  function sideBusy(childID) {
-    let busy = busyChildren.has(childID);
-    try { busy = busy || !!(Sessions && Sessions.Get && Sessions.Get(childID) && Sessions.Get(childID).busy); } catch (e) { }
-    return busy;
-  }
-
   function composerNode(sessionID, state) {
-    const busy = sideBusy(state.childID);
+    let busy = busyChildren.has(state.childID);
+    try { busy = busy || !!(Sessions && Sessions.Get && Sessions.Get(state.childID) && Sessions.Get(state.childID).busy); } catch (e) { }
     return ui.col({ w: "full", gap: 8, px: 12, py: 10 }, [
       quoteNodes(),
       ui.field({
@@ -1647,7 +1241,6 @@ module.exports = plugin.defineWindow((ctx) => {
           ui.button({ text: "结束", variant: "danger", onPress: () => end(sessionID) }),
         ]),
       ]),
-      tpsNode(state.childID, sideBusy(state.childID)),
       ui.divider(),
       messagesNode(sessionID, state),
       ui.divider(),
@@ -1682,7 +1275,6 @@ module.exports = plugin.defineWindow((ctx) => {
       }
     }
     busyChildren.delete(state.childID);
-    tpsForget(state.childID);
     quotes = [];
     if (cache.childID === state.childID) cache = emptyCache();
     putState(sessionID, null);
@@ -1874,7 +1466,6 @@ module.exports = plugin.defineWindow((ctx) => {
         Server.OnEvent(prefix).Connect((event) => {
           if (!cache.childID) return;
           const sessionID = eventSessionID(event);
-          handleTpsEvent(event);
           if (sessionID === cache.childID && event && typeof event.type === "string") {
             if (event.type === "session.execution.started") busyChildren.add(sessionID);
             if (["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted", "session.idle"].includes(event.type)) {
@@ -1893,7 +1484,6 @@ module.exports = plugin.defineWindow((ctx) => {
   if (ctx.Disposing && typeof ctx.Disposing.Connect === "function") {
     ctx.Disposing.Connect(() => {
       disposed = true;
-      tpsCancelTick();
       if (selectionTimer) {
         cancelDeferred(selectionTimer);
         selectionTimer = null;
