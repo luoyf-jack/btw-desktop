@@ -24,6 +24,8 @@ const BOUNDARY_TEXT = [
 
 const BOUNDARY_MARK = "btw-desktop-boundary";
 const DEFAULT_TITLE = "BTW 临时侧会话";
+const SELECTION_POPOVER_ID = "selection-quote";
+const QUOTE_MAX_CHARS = 6000;
 
 module.exports = plugin.defineWindow((ctx) => {
   const svc = (name) => {
@@ -38,6 +40,7 @@ module.exports = plugin.defineWindow((ctx) => {
   const Sessions = svc("Sessions");
   const Timeline = svc("Timeline");
   const Composer = svc("Composer");
+  const Popover = svc("Popover");
   const System = svc("System");
 
   const changed = ctx.CreateSignal();
@@ -51,6 +54,37 @@ module.exports = plugin.defineWindow((ctx) => {
   let refreshHandle = null;
   let quotes = [];
   const busyChildren = new Set();
+
+  // The panel currently rendered in the side region; Enter sends here, never to a stale global route.
+  let activePanelSessionID = null;
+  let lastRenderedSessionID = null;
+  let sideQuoteBusy = false;
+  let disposed = false;
+
+  // Side-session TPS tracker: the TPS statistics badge only renders the routed
+  // session's header, so the forked/child session is tracked here for the BTW panel.
+  const TPS_WINDOW_MS = 2000;
+  const TPS_MAX_WINDOW_MS = 5000;
+  const TPS_MIN_SPAN_MS = 350;
+  const TPS_MIN_AVG_SPAN_MS = 500;
+  const TPS_MIN_AVG_DELTAS = 3;
+  const TPS_LONG_WAIT_MS = 10000;
+  const TPS_MIN_FALLBACK_MS = 250;
+  const TPS_DEFAULT_RATIO = 4;
+  const TPS_RATIO_MIN = 0.5;
+  const TPS_RATIO_MAX = 12;
+  const tpsStates = new Map();
+  let tpsTick = null;
+
+  // Selection popover (only active when the host exposes DOM selection APIs; message menu is the fallback).
+  let selectionListenersAttached = false;
+  let selectionTimer = null;
+  let selectionSuppressedUntil = 0;
+  let dismissedSelectionKey = "";
+  let dismissedSelectionAt = 0;
+  let lastPointer = null;
+  let openPopoverKey = "";
+  let popoverOpenByUs = false;
 
   function emptyCache() {
     return { childID: null, parentID: null, messages: [], status: "empty", error: null, loadedAt: 0 };
@@ -299,23 +333,234 @@ module.exports = plugin.defineWindow((ctx) => {
     try { await api("POST", `/api/session/${Server.EncodeUri(childID)}/model`, { model: main }); } catch (e) { }
   }
 
-  function selectedText() {
+  function hostWindow() {
     try {
-      const host = typeof window !== "undefined" ? window : (typeof globalThis !== "undefined" ? globalThis : null);
-      if (!host || typeof host.getSelection !== "function") return "";
+      if (typeof window !== "undefined") return window;
+      if (typeof globalThis !== "undefined") return globalThis;
+    } catch (e) { }
+    return null;
+  }
+
+  function hostDocument() {
+    try {
+      if (typeof document !== "undefined") return document;
+      const host = hostWindow();
+      if (host && host.document) return host.document;
+    } catch (e) { }
+    return null;
+  }
+
+  function defer(fn, ms) {
+    try {
+      if (typeof task !== "undefined" && task && typeof task.delay === "function") {
+        const handle = task.delay(Math.max(0, Number(ms) || 0) / 1000, fn);
+        return { cancel: () => { try { if (typeof task.cancel === "function") task.cancel(handle); } catch (e) { } } };
+      }
+    } catch (e) { }
+    try {
+      if (typeof setTimeout === "function") {
+        const id = setTimeout(fn, Math.max(0, Number(ms) || 0));
+        return { cancel: () => { try { if (typeof clearTimeout === "function") clearTimeout(id); } catch (e) { } } };
+      }
+    } catch (e) { }
+    return null;
+  }
+
+  function cancelDeferred(handle) {
+    try { if (handle && typeof handle.cancel === "function") handle.cancel(); } catch (e) { }
+  }
+
+  function clipQuoteText(text) {
+    const value = String(text || "").trim();
+    if (!value) return "";
+    return value.length > QUOTE_MAX_CHARS ? `${value.slice(0, QUOTE_MAX_CHARS)}…` : value;
+  }
+
+  function selectionInfo() {
+    try {
+      const host = hostWindow();
+      if (!host || typeof host.getSelection !== "function") return null;
       const selection = host.getSelection();
-      if (!selection || selection.isCollapsed || selection.rangeCount === 0) return "";
+      if (!selection || selection.isCollapsed || selection.rangeCount === 0) return null;
       const node = selection.anchorNode;
       const element = node && (typeof Element !== "undefined" && node instanceof Element ? node : node.parentElement);
-      if (element && element.closest && element.closest("input, textarea, select, [contenteditable=''], [contenteditable='true']")) return "";
-      return String(selection.toString() || "").trim();
-    } catch (e) { return ""; }
+      if (element && element.closest && element.closest("input, textarea, select, [contenteditable=''], [contenteditable='true'], [contenteditable='plaintext-only'], [role='textbox']")) return null;
+      const text = clipQuoteText(selection.toString());
+      if (!text) return null;
+
+      let x = null;
+      let y = null;
+      try {
+        const range = typeof selection.getRangeAt === "function" ? selection.getRangeAt(0) : null;
+        const rect = range && typeof range.getBoundingClientRect === "function" ? range.getBoundingClientRect() : null;
+        if (rect && Number.isFinite(rect.left) && Number.isFinite(rect.top)) {
+          const width = Number.isFinite(rect.width) ? Math.max(0, rect.width) : 0;
+          const bottom = Number.isFinite(rect.bottom) ? rect.bottom : rect.top;
+          x = rect.left + Math.min(width / 2, 120);
+          y = bottom + 6;
+        }
+      } catch (e) { }
+
+      if ((!Number.isFinite(x) || !Number.isFinite(y)) && lastPointer && Number.isFinite(lastPointer.x) && Number.isFinite(lastPointer.y)) {
+        x = lastPointer.x;
+        y = lastPointer.y + 6;
+      }
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        x = 24;
+        y = 96;
+      }
+      return { text, x, y };
+    } catch (e) { return null; }
+  }
+
+  function selectedText() {
+    const info = selectionInfo();
+    return info ? info.text : "";
+  }
+
+  function selectionKeyFor(text, parentID) {
+    return `${parentID || ""}\n${text || ""}`;
+  }
+
+  function isSelectionPopoverOpen() {
+    try {
+      if (Popover && typeof Popover.IsOpen === "function") return !!Popover.IsOpen(SELECTION_POPOVER_ID);
+    } catch (e) { }
+    return popoverOpenByUs;
+  }
+
+  function closeSelectionPopover() {
+    openPopoverKey = "";
+    const wasOpen = popoverOpenByUs || isSelectionPopoverOpen();
+    popoverOpenByUs = false;
+    if (!wasOpen) return;
+    try { if (Popover && typeof Popover.Close === "function") Popover.Close(); } catch (e) { }
+  }
+
+  function suppressSelection(durationMs) {
+    selectionSuppressedUntil = Date.now() + (typeof durationMs === "number" ? durationMs : 800);
+  }
+
+  function suppressCurrentSelection(text, parentID) {
+    suppressSelection(800);
+    dismissedSelectionKey = selectionKeyFor(text, parentID);
+    dismissedSelectionAt = Date.now();
+  }
+
+  function openSelectionPopover(info, parentID) {
+    if (!info || !info.text || !parentID || disposed) return false;
+    if (!Popover || typeof Popover.Open !== "function") return false;
+    const key = selectionKeyFor(info.text, parentID);
+    if (isSelectionPopoverOpen() && openPopoverKey === key) return true;
+
+    let x = Number(info.x);
+    let y = Number(info.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      x = 24;
+      y = 96;
+    }
+    const host = hostWindow();
+    const viewportW = host && Number.isFinite(host.innerWidth) ? host.innerWidth : 0;
+    const viewportH = host && Number.isFinite(host.innerHeight) ? host.innerHeight : 0;
+    if (viewportW > 0) x = Math.max(8, Math.min(x, viewportW - 220));
+    if (viewportH > 0) y = Math.max(8, Math.min(y, viewportH - 96));
+    try {
+      Popover.Open({ id: SELECTION_POPOVER_ID, x, y, data: { text: info.text, parentID } });
+      openPopoverKey = key;
+      popoverOpenByUs = true;
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function verifySelectionForPopover() {
+    if (disposed) return;
+    if (Date.now() < selectionSuppressedUntil) return;
+    const parentID = routedID();
+    const info = selectionInfo();
+    if (!info || !parentID) {
+      dismissedSelectionKey = "";
+      closeSelectionPopover();
+      return;
+    }
+    const key = selectionKeyFor(info.text, parentID);
+    if (key === dismissedSelectionKey && Date.now() - dismissedSelectionAt < 1500) return;
+    dismissedSelectionKey = "";
+    openSelectionPopover(info, parentID);
+  }
+
+  function scheduleSelectionCheck(delayMs) {
+    if (disposed || !selectionListenersAttached) return;
+    if (selectionTimer) {
+      cancelDeferred(selectionTimer);
+      selectionTimer = null;
+    }
+    selectionTimer = defer(() => {
+      selectionTimer = null;
+      verifySelectionForPopover();
+    }, typeof delayMs === "number" ? delayMs : 140);
+  }
+
+  function onSelectionChange() {
+    scheduleSelectionCheck(140);
+  }
+
+  function onDocumentMouseUp(event) {
+    try {
+      if (event && Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
+        lastPointer = { x: event.clientX, y: event.clientY };
+      }
+    } catch (e) { }
+    scheduleSelectionCheck(30);
+  }
+
+  function onDocumentKeyUp(event) {
+    if (event && event.key === "Escape") return;
+    scheduleSelectionCheck(120);
+  }
+
+  function onDocumentKeyDown(event) {
+    if (event && event.key === "Escape") {
+      suppressSelection(300);
+      closeSelectionPopover();
+    }
+  }
+
+  function attachSelectionListeners() {
+    if (selectionListenersAttached || disposed) return;
+    const doc = hostDocument();
+    const host = hostWindow();
+    if (!doc || typeof doc.addEventListener !== "function") return;
+    if (!host || typeof host.getSelection !== "function") return;
+    try {
+      selectionListenersAttached = true;
+      doc.addEventListener("selectionchange", onSelectionChange, true);
+      doc.addEventListener("mouseup", onDocumentMouseUp, true);
+      doc.addEventListener("keyup", onDocumentKeyUp, true);
+      doc.addEventListener("keydown", onDocumentKeyDown, true);
+    } catch (e) {
+      detachSelectionListeners();
+    }
+  }
+
+  function detachSelectionListeners() {
+    if (!selectionListenersAttached) return;
+    selectionListenersAttached = false;
+    const doc = hostDocument();
+    if (!doc || typeof doc.removeEventListener !== "function") return;
+    try {
+      doc.removeEventListener("selectionchange", onSelectionChange, true);
+      doc.removeEventListener("mouseup", onDocumentMouseUp, true);
+      doc.removeEventListener("keyup", onDocumentKeyUp, true);
+      doc.removeEventListener("keydown", onDocumentKeyDown, true);
+    } catch (e) { }
   }
 
   function addQuote(text) {
-    const value = String(text || "").trim();
+    const value = clipQuoteText(text);
     if (!value) return false;
-    quotes = [...quotes, { id: `q-${Date.now()}-${quotes.length}`, text: value.length > 6000 ? `${value.slice(0, 6000)}…` : value }];
+    quotes = [...quotes, { id: `q-${Date.now()}-${quotes.length}`, text: value }];
     changed.Fire();
     return true;
   }
@@ -410,9 +655,13 @@ module.exports = plugin.defineWindow((ctx) => {
 
   function sendFromComposer(sessionID, raw) {
     const state = stateFor(sessionID);
-    if (!state) return;
+    if (!state) return false;
+    if (sending) {
+      toastError("侧会话正在发送，请稍后再试");
+      return false;
+    }
     const value = String(raw === undefined ? composer.Text() : raw).trim();
-    if (!value) return;
+    if (!value) return false;
     composer.SetText("");
     sendToChild(state.childID, value).then((ok) => {
       if (!ok) {
@@ -424,13 +673,25 @@ module.exports = plugin.defineWindow((ctx) => {
         putState(sessionID, Object.assign({}, current, { title: titleFrom(value) }));
       }
     });
+    return true;
   }
 
-  async function start(sessionID, question) {
+  function sendFromPanelComposer() {
+    const sessionID = activePanelSessionID;
+    if (!sessionID) return false;
+    if (typeof composer.Composing === "function") {
+      try { if (composer.Composing()) return false; } catch (e) { }
+    }
+    return sendFromComposer(sessionID);
+  }
+
+  async function start(sessionID, question, initialQuote) {
     if (!sessionID) {
       toastError("先打开一个主会话，再开启临时侧会话");
-      return;
+      return false;
     }
+    const hasInitialQuote = initialQuote !== undefined && initialQuote !== null;
+    const explicitQuote = hasInitialQuote ? clipQuoteText(initialQuote) : "";
 
     const existing = stateFor(sessionID);
     if (existing) {
@@ -439,21 +700,26 @@ module.exports = plugin.defineWindow((ctx) => {
         alive = await childExists(existing.childID);
       } catch (error) {
         toastError(`无法检查已有侧会话：${errText(error)}`);
-        return;
+        return false;
       }
       if (alive) {
         if (Layout) Layout.OpenPanel("main");
+        if (explicitQuote) addQuote(explicitQuote);
         if (question) await sendToChild(existing.childID, question);
         else scheduleLoad(existing.childID);
-        return;
+        return true;
       }
-      if (cache.childID === existing.childID) cache = emptyCache();
+      if (cache.childID === existing.childID) {
+        tpsForget(existing.childID);
+        tpsCancelTick();
+        cache = emptyCache();
+      }
       putState(sessionID, null);
     }
 
     if (!parentHasMessages(sessionID)) {
       toastError("先在主会话里发一条消息，再开启临时侧会话");
-      return;
+      return false;
     }
 
     let childID = null;
@@ -480,16 +746,19 @@ module.exports = plugin.defineWindow((ctx) => {
         });
       } catch (e) { }
 
-      const selection = selectedText();
-      if (selection) addQuote(selection);
       await followModel(sessionID, childID);
 
       cache = { childID, parentID: sessionID, messages: [], status: "loading", error: null, loadedAt: 0 };
-      if (Layout) Layout.OpenPanel("main");
+      try { if (Layout) Layout.OpenPanel("main"); } catch (e) { }
       scheduleLoad(childID, true);
+
+      // Add the quote only after the side session exists, so a failed creation never leaves a stray quote.
+      const quoteText = hasInitialQuote ? explicitQuote : selectedText();
+      if (quoteText) addQuote(quoteText);
       changed.Fire();
 
       if (question) await sendToChild(childID, question);
+      return true;
     } catch (error) {
       if (childID) {
         try { await api("DELETE", `/api/session/${Server.EncodeUri(childID)}`); } catch (e) { }
@@ -498,14 +767,17 @@ module.exports = plugin.defineWindow((ctx) => {
       cache = emptyCache();
       changed.Fire();
       toastError(`创建临时侧会话失败：${errText(error)}`);
+      return false;
     }
   }
 
-  async function startFast(sessionID, question) {
+  async function startFast(sessionID, question, initialQuote) {
     if (!sessionID) {
       toastError("先打开一个主会话，再开启快速侧会话");
-      return;
+      return false;
     }
+    const hasInitialQuote = initialQuote !== undefined && initialQuote !== null;
+    const explicitQuote = hasInitialQuote ? clipQuoteText(initialQuote) : "";
 
     const existing = stateFor(sessionID);
     if (existing) {
@@ -514,21 +786,26 @@ module.exports = plugin.defineWindow((ctx) => {
         alive = await childExists(existing.childID);
       } catch (error) {
         toastError(`无法检查已有侧会话：${errText(error)}`);
-        return;
+        return false;
       }
       if (alive) {
         if (Layout) Layout.OpenPanel("main");
+        if (explicitQuote) addQuote(explicitQuote);
         if (question) await sendToChild(existing.childID, question);
         else scheduleLoad(existing.childID);
-        return;
+        return true;
       }
-      if (cache.childID === existing.childID) cache = emptyCache();
+      if (cache.childID === existing.childID) {
+        tpsForget(existing.childID);
+        tpsCancelTick();
+        cache = emptyCache();
+      }
       putState(sessionID, null);
     }
 
     if (!parentHasMessages(sessionID)) {
       toastError("先在主会话里发一条消息，再开启快速侧会话");
-      return;
+      return false;
     }
 
     let childID = null;
@@ -561,16 +838,19 @@ module.exports = plugin.defineWindow((ctx) => {
         });
       } catch (e) { }
 
-      const selection = selectedText();
-      if (selection) addQuote(selection);
       await followModel(sessionID, childID);
 
       cache = { childID, parentID: sessionID, messages: [], status: "loading", error: null, loadedAt: 0 };
-      if (Layout) Layout.OpenPanel("main");
+      try { if (Layout) Layout.OpenPanel("main"); } catch (e) { }
       scheduleLoad(childID, true);
+
+      // Add the quote only after the fast session exists, so a failed creation never leaves a stray quote.
+      const quoteText = hasInitialQuote ? explicitQuote : selectedText();
+      if (quoteText) addQuote(quoteText);
       changed.Fire();
 
       if (question) await sendToChild(childID, question);
+      return true;
     } catch (error) {
       if (childID) {
         try { await api("DELETE", `/api/session/${Server.EncodeUri(childID)}`); } catch (e) { }
@@ -579,6 +859,7 @@ module.exports = plugin.defineWindow((ctx) => {
       cache = emptyCache();
       changed.Fire();
       toastError(`创建快速侧会话失败：${errText(error)}`);
+      return false;
     }
   }
 
@@ -653,6 +934,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
     try { await api("DELETE", `/api/session/${Server.EncodeUri(state.childID)}`); } catch (e) { }
     busyChildren.delete(state.childID);
+    tpsForget(state.childID);
     quotes = [];
     if (cache.childID === state.childID) cache = emptyCache();
     putState(sessionID, null);
@@ -674,6 +956,118 @@ module.exports = plugin.defineWindow((ctx) => {
       scheduleLoad(state.childID, true);
     } catch (error) {
       toastError(`停止失败：${errText(error)}`);
+    }
+  }
+
+  function focusSideComposer(parentID) {
+    const run = () => {
+      if (disposed) return;
+      if (parentID && activePanelSessionID && String(activePanelSessionID) !== String(parentID)) return;
+      try { if (composer && typeof composer.Focus === "function") composer.Focus(); } catch (e) { }
+    };
+    const handle = defer(run, 60);
+    if (!handle) run();
+  }
+
+  function sessionStillRouted(parentID) {
+    if (!parentID) return false;
+    let current = null;
+    try { current = routedID(); } catch (e) { }
+    return !current || String(current) === String(parentID);
+  }
+
+  function quoteMainSelection(parentID, text) {
+    const value = clipQuoteText(text);
+    const sessionID = parentID ? String(parentID) : "";
+    suppressCurrentSelection(value, sessionID);
+    closeSelectionPopover();
+    if (!sessionID || !value) {
+      toastError("请先在主会话中选中一段文本");
+      return false;
+    }
+    if (!sessionStillRouted(sessionID)) {
+      toastError("主会话已切换，请重新选择文本");
+      return false;
+    }
+
+    let attached = false;
+    try {
+      if (Composer && typeof Composer.Active === "function" && Composer.Active()
+        && typeof Composer.Quotable === "function" && Composer.Quotable()
+        && typeof Composer.AttachQuote === "function") {
+        Composer.AttachQuote({ text: value, label: "主对话引用", source: "BTW", focus: true });
+        attached = true;
+      }
+    } catch (e) { }
+
+    if (attached) {
+      toastSuccess("已添加主对话引用，未发送");
+      return true;
+    }
+
+    try {
+      if (Composer && typeof Composer.InsertText === "function") {
+        const draft = typeof Composer.Text === "function" ? String(Composer.Text() || "") : "";
+        const block = quoteBlock({ text: value });
+        Composer.InsertText(`${draft.trim() ? "\n\n" : ""}${block}`);
+        if (typeof Composer.Focus === "function") Composer.Focus();
+        toastSuccess("已添加到主对话输入框，未发送");
+        return true;
+      }
+    } catch (error) {
+      toastError(`添加主对话引用失败：${errText(error)}`);
+      return false;
+    }
+    toastError("当前没有可用的主对话输入框");
+    return false;
+  }
+
+  async function quoteSideSelection(parentID, text) {
+    const value = clipQuoteText(text);
+    const sessionID = parentID ? String(parentID) : "";
+    suppressCurrentSelection(value, sessionID);
+    closeSelectionPopover();
+    if (!sessionID || !value) {
+      toastError("请先在主会话中选中一段文本");
+      return false;
+    }
+    if (!sessionStillRouted(sessionID)) {
+      toastError("主会话已切换，请重新选择文本");
+      return false;
+    }
+    if (sideQuoteBusy) return false;
+    sideQuoteBusy = true;
+    try {
+      const existing = stateFor(sessionID);
+      if (existing) {
+        let alive = true;
+        try {
+          alive = await childExists(existing.childID);
+        } catch (error) {
+          toastError(`无法检查已有侧会话：${errText(error)}`);
+          return false;
+        }
+        if (alive) {
+          try { if (Layout) Layout.OpenPanel("main"); } catch (e) { }
+          addQuote(value);
+          scheduleLoad(existing.childID);
+          focusSideComposer(sessionID);
+          changed.Fire();
+          return true;
+        }
+        if (cache.childID === existing.childID) cache = emptyCache();
+        putState(sessionID, null);
+      }
+
+      // No side session, or the old one is gone: create a fast side session with the saved quote.
+      const ok = await startFast(sessionID, "", value);
+      if (ok) focusSideComposer(sessionID);
+      return !!ok;
+    } catch (error) {
+      toastError(`临时对话引用失败：${errText(error)}`);
+      return false;
+    } finally {
+      sideQuoteBusy = false;
     }
   }
 
@@ -708,6 +1102,8 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   function clearStale(sessionID) {
+    tpsForget(cache.childID);
+    tpsCancelTick();
     cache = emptyCache();
     putState(sessionID, null);
     changed.Fire();
@@ -729,11 +1125,386 @@ module.exports = plugin.defineWindow((ctx) => {
     else toastSuccess(body);
   }
 
+  function tpsClamp(value, min, max) {
+    return Math.min(max, Math.max(min, value));
+  }
+
+  function tpsFormatRate(value) {
+    if (!Number.isFinite(value) || value <= 0) return "0";
+    if (value >= 9.95) return String(Math.round(value));
+    return value.toFixed(1);
+  }
+
+  function tpsFormatTokens(value) {
+    if (!Number.isFinite(value) || value <= 0) return "0";
+    const rounded = Math.round(value);
+    if (rounded >= 1000000000) return `${Math.round(rounded / 1000000000)}B`;
+    if (rounded >= 1000000) return `${Math.round(rounded / 1000000)}M`;
+    if (rounded >= 10000) return `${Math.round(rounded / 1000)}k`;
+    return String(rounded);
+  }
+
+  function tpsFormatSeconds(ms) {
+    if (!Number.isFinite(ms) || ms <= 0) return "0s";
+    const rounded = Math.round(ms);
+    if (rounded < 1000) return `${rounded}ms`;
+    if (rounded < 9950) return `${(rounded / 1000).toFixed(1)}s`;
+    return `${Math.round(rounded / 1000)}s`;
+  }
+
+  function tpsNewLive(ratio, stepID) {
+    return {
+      stepID: stepID || "",
+      startedAt: 0,
+      firstOutputAt: 0,
+      firstTextAt: 0,
+      firstCountedAt: 0,
+      lastDeltaAt: 0,
+      lastActivityAt: 0,
+      streamedAt: 0,
+      sawReasoningOutput: false,
+      countedDeltas: 0,
+      stepChars: 0,
+      toolChars: 0,
+      samples: [],
+      ratio: ratio || TPS_DEFAULT_RATIO,
+    };
+  }
+
+  function tpsNewState() {
+    return {
+      ratio: TPS_DEFAULT_RATIO,
+      live: tpsNewLive(TPS_DEFAULT_RATIO),
+      last: null,
+      stepsByMessage: {},
+      totals: { steps: 0, tokens: 0, genMs: 0, ttftMs: 0, ttftCount: 0 },
+      running: false,
+    };
+  }
+
+  function tpsStateFor(childID) {
+    let state = tpsStates.get(childID);
+    if (!state) {
+      state = tpsNewState();
+      tpsStates.set(childID, state);
+    }
+    return state;
+  }
+
+  function tpsForget(childID) {
+    if (!childID) return;
+    tpsStates.delete(childID);
+  }
+
+  function tpsCancelTick() {
+    if (tpsTick) {
+      cancelDeferred(tpsTick);
+      tpsTick = null;
+    }
+  }
+
+  function tpsScheduleTick() {
+    if (tpsTick || disposed) return;
+    const run = () => {
+      tpsTick = null;
+      if (disposed) return;
+      const childID = cache.childID;
+      const state = childID ? tpsStates.get(childID) : null;
+      if (state && state.running) {
+        changed.Fire();
+        tpsScheduleTick();
+      }
+    };
+    tpsTick = defer(run, 250);
+  }
+
+  function tpsEventTime(event) {
+    return event && Number(event.created) > 0 ? Number(event.created) : Date.now();
+  }
+
+  function tpsBegin(childID, data, event) {
+    const state = tpsStateFor(childID);
+    const started = data && Number(data.started) > 0 ? Number(data.started) : tpsEventTime(event);
+    state.live = tpsNewLive(state.ratio, data && data.assistantMessageID ? String(data.assistantMessageID) : "");
+    state.live.startedAt = started;
+    state.running = true;
+    tpsScheduleTick();
+  }
+
+  function tpsMarkFirstOutput(live, time) {
+    if (!live.firstOutputAt) live.firstOutputAt = time;
+  }
+
+  function tpsPush(childID, data, event, kind) {
+    const delta = data && typeof data.delta === "string" ? data.delta : "";
+    if (!delta) return;
+    const state = tpsStateFor(childID);
+    const live = state.live;
+    const time = tpsEventTime(event);
+    if (!live.startedAt) live.startedAt = time;
+    tpsMarkFirstOutput(live, time);
+    if (!live.firstTextAt) live.firstTextAt = time;
+    if (!live.firstCountedAt) live.firstCountedAt = time;
+    live.lastDeltaAt = time;
+    live.lastActivityAt = Math.max(live.lastActivityAt, time);
+    live.countedDeltas += 1;
+    live.stepChars += delta.length;
+    if (kind === "reasoning") live.sawReasoningOutput = true;
+    live.samples.push({ at: time, chars: delta.length, kind });
+    const cutoff = time - TPS_MAX_WINDOW_MS;
+    while (live.samples.length > 0 && live.samples[0].at < cutoff) live.samples.shift();
+    state.running = true;
+    tpsScheduleTick();
+  }
+
+  function tpsToolInputStart(childID, data, event) {
+    const state = tpsStateFor(childID);
+    const live = state.live;
+    const time = tpsEventTime(event);
+    if (!live.startedAt) live.startedAt = time;
+    tpsMarkFirstOutput(live, time);
+    if (!live.firstCountedAt) live.firstCountedAt = time;
+    live.lastActivityAt = Math.max(live.lastActivityAt, time);
+    state.running = true;
+  }
+
+  function tpsToolInputEnd(childID, data, event) {
+    const state = tpsStateFor(childID);
+    const live = state.live;
+    const time = tpsEventTime(event);
+    if (!live.startedAt) live.startedAt = time;
+    tpsMarkFirstOutput(live, time);
+    if (!live.firstCountedAt) live.firstCountedAt = time;
+    live.lastActivityAt = Math.max(live.lastActivityAt, time);
+    live.toolChars += data && typeof data.text === "string" ? data.text.length : 0;
+  }
+
+  function tpsStreamed(childID, event) {
+    const state = tpsStates.get(childID);
+    if (!state) return;
+    state.live.streamedAt = tpsEventTime(event);
+  }
+
+  function tpsFinish(childID, data, event) {
+    const state = tpsStateFor(childID);
+    const live = state.live;
+    const tokens = data && data.tokens && typeof data.tokens === "object" ? data.tokens : null;
+    const outputTokens = tokens && Number.isFinite(tokens.output) ? Math.max(0, tokens.output) : 0;
+    const reasoningTokens = tokens && Number.isFinite(tokens.reasoning) ? Math.max(0, tokens.reasoning) : 0;
+    const produced = outputTokens + reasoningTokens;
+    const end = tpsEventTime(event);
+    const streamedEnd = live.streamedAt >= live.startedAt ? live.streamedAt : 0;
+    const stepEnd = streamedEnd > 0 ? Math.min(end, streamedEnd) : end;
+    const stepID = data && data.assistantMessageID ? String(data.assistantMessageID) : "";
+    const valid = live.startedAt > 0 && live.startedAt <= end && (!live.stepID || !stepID || live.stepID === stepID);
+    let ratio = live.ratio;
+
+    if (valid && produced > 0) {
+      const hiddenReasoning = reasoningTokens > 0 && !live.sawReasoningOutput;
+      const ignoredReasoning = hiddenReasoning;
+      const timingStart = live.firstCountedAt > 0 ? live.firstCountedAt : live.firstOutputAt;
+      const observedEnd = streamedEnd > 0 ? Math.max(streamedEnd, live.lastDeltaAt) : Math.max(live.lastActivityAt, live.lastDeltaAt);
+      const observedSpan = timingStart > 0 && observedEnd >= timingStart ? observedEnd - timingStart : 0;
+      const reliable = !ignoredReasoning && live.countedDeltas >= TPS_MIN_AVG_DELTAS && observedSpan >= TPS_MIN_AVG_SPAN_MS;
+      const invisible = live.startedAt > 0 && live.firstOutputAt === 0;
+      const waitMs = invisible
+        ? Math.max(0, (streamedEnd > 0 ? streamedEnd : end) - live.startedAt)
+        : live.firstOutputAt > 0 ? Math.max(0, live.firstOutputAt - live.startedAt) : 0;
+      const longWait = waitMs > TPS_LONG_WAIT_MS;
+      let genMs;
+      if (reliable) {
+        genMs = Math.max(1, observedEnd - Math.max(live.startedAt, timingStart));
+      } else {
+        const from = timingStart > 0 ? timingStart : live.firstOutputAt > 0 ? live.firstOutputAt : live.startedAt;
+        const span = observedEnd > from ? observedEnd - from : 0;
+        genMs = !invisible && from > 0
+          ? Math.max(TPS_MIN_FALLBACK_MS, span)
+          : Math.max(1, (streamedEnd > 0 ? streamedEnd : end) - live.startedAt);
+      }
+      const rate = produced / (Math.max(1, genMs) / 1000);
+      const ttftMs = live.firstTextAt > 0 ? Math.max(0, live.firstTextAt - live.startedAt) : undefined;
+      const step = {
+        id: stepID || live.stepID,
+        tokens: produced,
+        outputTokens,
+        reasoningTokens,
+        rate,
+        genMs,
+        waitMs,
+        ttftMs,
+        approx: !reliable || invisible || longWait,
+        longWait,
+        at: stepEnd,
+      };
+      state.last = step;
+      if (step.id) state.stepsByMessage[step.id] = step;
+      state.totals.steps += 1;
+      state.totals.tokens += produced;
+      state.totals.genMs += genMs;
+      if (ttftMs !== undefined) {
+        state.totals.ttftMs += ttftMs;
+        state.totals.ttftCount += 1;
+      }
+      const chars = live.stepChars + live.toolChars;
+      if (chars >= 32 && !ignoredReasoning && produced > 0) {
+        const sample = tpsClamp(chars / produced, TPS_RATIO_MIN, TPS_RATIO_MAX);
+        ratio = tpsClamp(live.ratio * 0.5 + sample * 0.5, TPS_RATIO_MIN, TPS_RATIO_MAX);
+      }
+    }
+
+    state.ratio = ratio;
+    state.live = tpsNewLive(ratio);
+    state.running = false;
+  }
+
+  function tpsResetLive(childID) {
+    const state = tpsStates.get(childID);
+    if (!state) return;
+    state.live = tpsNewLive(state.ratio);
+    state.running = false;
+  }
+
+  function handleTpsEvent(event) {
+    if (!event || typeof event.type !== "string" || event.type.indexOf("session.") !== 0) return;
+    const sessionID = eventSessionID(event);
+    if (!sessionID || !cache.childID || sessionID !== cache.childID) return;
+    const data = event.data && typeof event.data === "object" ? event.data : {};
+    switch (event.type) {
+      case "session.step.started":
+        tpsBegin(sessionID, data, event);
+        break;
+      case "session.text.delta":
+        tpsPush(sessionID, data, event, "text");
+        break;
+      case "session.reasoning.delta":
+        tpsPush(sessionID, data, event, "reasoning");
+        break;
+      case "session.tool.input.started":
+        tpsToolInputStart(sessionID, data, event);
+        break;
+      case "session.tool.input.ended":
+        tpsToolInputEnd(sessionID, data, event);
+        break;
+      case "session.step.streamed":
+        tpsStreamed(sessionID, event);
+        break;
+      case "session.step.ended":
+        tpsFinish(sessionID, data, event);
+        break;
+      case "session.step.failed":
+      case "session.retry.scheduled":
+      case "session.idle":
+        tpsResetLive(sessionID);
+        break;
+      case "session.deleted":
+        tpsForget(sessionID);
+        break;
+      default:
+        break;
+    }
+  }
+
+  function tpsLiveRate(live, now) {
+    if (!live.firstCountedAt) return undefined;
+    const from = Math.max(live.firstCountedAt, now - TPS_WINDOW_MS);
+    let chars = 0;
+    let count = 0;
+    for (const sample of live.samples) {
+      if (sample.at >= from) {
+        chars += sample.chars;
+        count += 1;
+      }
+    }
+    if (count === 0) return undefined;
+    const span = Math.max(TPS_MIN_SPAN_MS, now - from) / 1000;
+    return chars / (live.ratio || TPS_DEFAULT_RATIO) / span;
+  }
+
+  function tpsSnapshot(childID) {
+    const state = childID ? tpsStates.get(childID) : null;
+    if (!state) return null;
+    const running = state.running;
+    const liveRate = running ? tpsLiveRate(state.live, Math.max(Date.now(), state.live.lastDeltaAt || 0)) : undefined;
+    const liveTokens = running ? (state.live.stepChars + state.live.toolChars) / (state.live.ratio || TPS_DEFAULT_RATIO) : 0;
+    const totals = state.totals;
+    const avg = totals.steps > 0 && totals.genMs > 0 ? totals.tokens / (totals.genMs / 1000) : undefined;
+    if (!state.last && !running && avg === undefined) return null;
+    return { running, liveRate, liveTokens, last: state.last, totals, avg };
+  }
+
+  function tpsNode(childID, busy) {
+    const snap = tpsSnapshot(childID);
+    if (!snap) return null;
+    const parts = [];
+    if (snap.liveRate !== undefined) {
+      parts.push(ui.text(`~${tpsFormatRate(snap.liveRate)} tok/s`, {
+        key: "btw-tps-live",
+        size: 11,
+        weight: "semibold",
+        color: "status-success",
+        tabular: true,
+        noWrap: true,
+        help: "侧会话实时 TPS：按文本/推理 delta 的 2 秒滑动窗口估算",
+      }));
+      if (snap.liveTokens > 0) {
+        parts.push(ui.text(`已输出 ~${tpsFormatTokens(snap.liveTokens)} tok`, {
+          key: "btw-tps-live-tokens",
+          size: 11,
+          color: "text-weak",
+          tabular: true,
+          noWrap: true,
+        }));
+      }
+    } else if (busy || snap.running) {
+      parts.push(ui.text("等待输出…", { key: "btw-tps-wait", size: 11, color: "text-weak", noWrap: true }));
+    }
+    if (snap.last) {
+      parts.push(ui.text(`${snap.last.approx ? "~" : ""}${tpsFormatRate(snap.last.rate)} avg`, {
+        key: "btw-tps-last",
+        size: 11,
+        color: "text-weak",
+        tabular: true,
+        noWrap: true,
+        help: `上一轮输出 ${tpsFormatTokens(snap.last.tokens)} tok，生成 ${tpsFormatSeconds(snap.last.genMs)}，首 token ${snap.last.ttftMs !== undefined ? tpsFormatSeconds(snap.last.ttftMs) : "未知"}`,
+      }));
+    }
+    if (snap.avg !== undefined) {
+      parts.push(ui.text(`会话 ${snap.avg >= 9.95 ? tpsFormatRate(snap.avg) : `~${tpsFormatRate(snap.avg)}`} avg`, {
+        key: "btw-tps-avg",
+        size: 11,
+        color: "text-weak",
+        tabular: true,
+        noWrap: true,
+        help: "侧会话所有已完成步骤的平均 TPS（按生成时间加权）",
+      }));
+    }
+    if (!parts.length) return null;
+    const children = [ui.text("TPS", { key: "btw-tps-label", size: 11, weight: "semibold", color: "accent" })];
+    parts.forEach((part, index) => {
+      if (index > 0) children.push(ui.text("·", { key: `btw-tps-sep-${index}`, size: 11, color: "text-weaker" }));
+      children.push(part);
+    });
+    return ui.row({ key: "btw-tps", w: "full", gap: 4, align: "center", wrap: true, px: 12, py: 0 }, children);
+  }
+
   function messageNode(message, index) {
     const user = roleOf(message) === "user";
     const text = textOf(message).trim();
-    return ui.col({ key: idOf(message) || `msg-${index}`, w: "full", gap: 4, px: 10, py: 8, radius: 8, fill: user ? "surface-hover" : undefined }, [
+    const id = idOf(message);
+    const tpsState = cache.childID ? tpsStates.get(cache.childID) : null;
+    const step = id && tpsState ? tpsState.stepsByMessage[id] : null;
+    const label = ui.row({ gap: 6, align: "center", wrap: true }, [
       ui.text(user ? "你" : "助手", { size: 11, weight: "semibold", color: user ? "accent" : "text-weak" }),
+      step ? ui.text(`${step.approx ? "~" : ""}${tpsFormatRate(step.rate)} tok/s`, {
+        key: `btw-msg-tps-${id}`,
+        size: 10,
+        color: "text-weak",
+        tabular: true,
+        help: `本轮输出 ${tpsFormatTokens(step.tokens)} tok，生成 ${tpsFormatSeconds(step.genMs)}，首 token ${step.ttftMs !== undefined ? tpsFormatSeconds(step.ttftMs) : "未知"}`,
+      }) : null,
+    ]);
+    return ui.col({ key: id || `msg-${index}`, w: "full", gap: 4, px: 10, py: 8, radius: 8, fill: user ? "surface-hover" : undefined }, [
+      label,
       text
         ? ui.markdown({ source: text, w: "full", selectable: true })
         : ui.text("（这条消息没有可显示的文本内容）", { size: 12, color: "text-weaker" }),
@@ -789,9 +1560,14 @@ module.exports = plugin.defineWindow((ctx) => {
     ));
   }
 
+  function sideBusy(childID) {
+    let busy = busyChildren.has(childID);
+    try { busy = busy || !!(Sessions && Sessions.Get && Sessions.Get(childID) && Sessions.Get(childID).busy); } catch (e) { }
+    return busy;
+  }
+
   function composerNode(sessionID, state) {
-    let busy = busyChildren.has(state.childID);
-    try { busy = busy || !!(Sessions && Sessions.Get && Sessions.Get(state.childID) && Sessions.Get(state.childID).busy); } catch (e) { }
+    const busy = sideBusy(state.childID);
     return ui.col({ w: "full", gap: 8, px: 12, py: 10 }, [
       quoteNodes(),
       ui.field({
@@ -799,8 +1575,9 @@ module.exports = plugin.defineWindow((ctx) => {
         editor: composer,
         w: "full",
         multiline: true,
+        keys: ["Enter"],
         minH: 64,
-        placeholder: "在侧会话里提问…（Enter 换行，Mod+Enter 发送）",
+        placeholder: "在侧会话里提问…（Enter 发送，Shift+Enter 换行）",
         onSubmit: (event) => sendFromComposer(sessionID, event && event.text),
       }),
       ui.row({ w: "full", justify: "between", align: "center", wrap: true, gap: 6 }, [
@@ -821,6 +1598,21 @@ module.exports = plugin.defineWindow((ctx) => {
   function renderPanel(view, props) {
     changed.Version();
     const sessionID = routedID(props);
+    if (sessionID !== lastRenderedSessionID) {
+      const previousSessionID = lastRenderedSessionID;
+      lastRenderedSessionID = sessionID;
+      dismissedSelectionKey = "";
+      closeSelectionPopover();
+      if (previousSessionID !== null) {
+        const staleSelection = selectionInfo();
+        suppressSelection(600);
+        if (staleSelection) {
+          dismissedSelectionKey = selectionKeyFor(staleSelection.text, sessionID);
+          dismissedSelectionAt = Date.now();
+        }
+      }
+    }
+    activePanelSessionID = sessionID;
     const state = stateFor(sessionID);
 
     if (!state) {
@@ -855,6 +1647,7 @@ module.exports = plugin.defineWindow((ctx) => {
           ui.button({ text: "结束", variant: "danger", onPress: () => end(sessionID) }),
         ]),
       ]),
+      tpsNode(state.childID, sideBusy(state.childID)),
       ui.divider(),
       messagesNode(sessionID, state),
       ui.divider(),
@@ -889,6 +1682,7 @@ module.exports = plugin.defineWindow((ctx) => {
       }
     }
     busyChildren.delete(state.childID);
+    tpsForget(state.childID);
     quotes = [];
     if (cache.childID === state.childID) cache = emptyCache();
     putState(sessionID, null);
@@ -906,6 +1700,63 @@ module.exports = plugin.defineWindow((ctx) => {
     width: 460,
     render: renderPanel,
   });
+
+  if (typeof ctx.AddPopover === "function") {
+    ctx.AddPopover({
+      id: SELECTION_POPOVER_ID,
+      title: "引用选区",
+      width: 200,
+      render: (view, props) => {
+        const data = props && props.data ? props.data : {};
+        const text = typeof data.text === "string" ? data.text : "";
+        const parentID = data.parentID ? String(data.parentID) : "";
+        return ui.col({ key: "btw-selection-quote", w: "full", gap: 2, pad: 4, radius: 10, fill: "bg-base", shadow: "floating" }, [
+          ui.button({
+            key: "btw-selection-quote-main",
+            text: "主对话引用",
+            variant: "ghost",
+            w: "full",
+            onPress: () => quoteMainSelection(parentID, text),
+          }),
+          ui.button({
+            key: "btw-selection-quote-side",
+            text: "临时对话引用",
+            variant: "ghost",
+            w: "full",
+            onPress: () => quoteSideSelection(parentID, text),
+          }),
+        ]);
+      },
+    });
+  }
+
+  // Fallback and secondary entry: timeline message action / context menu rows.
+  if (typeof ctx.AddSlot === "function") {
+    ctx.AddSlot({
+      id: "message-quote-actions",
+      at: "session.message.menu",
+      order: 50,
+      render: (view, props) => {
+        const text = clipQuoteText(props && props.text);
+        const parentID = props && props.sessionId ? String(props.sessionId) : "";
+        if (!text || !parentID) return null;
+        return ui.col({ key: "btw-message-quote-actions", w: "full", gap: 2 }, [
+          ui.button({
+            key: "btw-message-quote-main",
+            text: "主对话引用",
+            variant: "ghost",
+            onPress: () => quoteMainSelection(parentID, text),
+          }),
+          ui.button({
+            key: "btw-message-quote-side",
+            text: "临时对话引用",
+            variant: "ghost",
+            onPress: () => quoteSideSelection(parentID, text),
+          }),
+        ]);
+      },
+    });
+  }
 
   ctx.AddCommand({
     id: "open",
@@ -996,14 +1847,34 @@ module.exports = plugin.defineWindow((ctx) => {
     run: () => quoteSelection(),
   });
 
+  // Connected once per plugin setup (never inside render): plain Enter sends, Shift+Enter stays a newline.
+  if (composer.KeyPressed && typeof composer.KeyPressed.Connect === "function") {
+    composer.KeyPressed.Connect((key) => {
+      if (key !== "Enter") return;
+      sendFromPanelComposer();
+    });
+  }
+
   if (store && store.Changed) store.Changed.Connect(() => changed.Fire());
-  if (Sessions && Sessions.Changed) Sessions.Changed.Connect(() => changed.Fire());
+  if (Sessions && Sessions.Changed) {
+    Sessions.Changed.Connect(() => {
+      if (isSelectionPopoverOpen()) {
+        const info = selectionInfo();
+        const current = routedID();
+        if (!info || !current || selectionKeyFor(info.text, current) !== openPopoverKey) {
+          closeSelectionPopover();
+        }
+      }
+      changed.Fire();
+    });
+  }
   if (Server && Server.OnEvent) {
     for (const prefix of ["message.", "session."]) {
       try {
         Server.OnEvent(prefix).Connect((event) => {
           if (!cache.childID) return;
           const sessionID = eventSessionID(event);
+          handleTpsEvent(event);
           if (sessionID === cache.childID && event && typeof event.type === "string") {
             if (event.type === "session.execution.started") busyChildren.add(sessionID);
             if (["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted", "session.idle"].includes(event.type)) {
@@ -1015,5 +1886,20 @@ module.exports = plugin.defineWindow((ctx) => {
         });
       } catch (e) { }
     }
+  }
+
+  attachSelectionListeners();
+
+  if (ctx.Disposing && typeof ctx.Disposing.Connect === "function") {
+    ctx.Disposing.Connect(() => {
+      disposed = true;
+      tpsCancelTick();
+      if (selectionTimer) {
+        cancelDeferred(selectionTimer);
+        selectionTimer = null;
+      }
+      detachSelectionListeners();
+      closeSelectionPopover();
+    });
   }
 });
