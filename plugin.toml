@@ -1,6 +1,6 @@
 id = "btw-desktop"
 name = "BTW Side Sessions"
-version = "0.3.0"
+version = "0.3.1"
 contract = "1.22"
 description = "Temporary side conversations: full or fast fork, merge back, stop, and selection quotes."
 entry = "init.js"

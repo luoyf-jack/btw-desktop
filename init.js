@@ -2,7 +2,7 @@
 //
 // Commands (the desktop already owns /btw for one-shot questions, so these use /side*):
 //   /side [question]   full fork into an archived temporary side session
-//   /side-fast [q]     no full fork: create a child with a compact recent-text context
+//   /side-fast [q]     no full fork: create an independent root with a compact recent-text context
 //   /side-merge        merge plain-text side Q&A into the parent as a synthetic message, then delete it
 //   /side-copy         copy the same merge text into the parent composer, without deleting the side session
 //   /side-stop         interrupt the side session's running agent
@@ -112,6 +112,17 @@ module.exports = plugin.defineWindow((ctx) => {
       if (value && value.childID === childID) return Object.assign({ parentID }, value);
     }
     return null;
+  }
+
+  // 0.3.0 and earlier created fast side sessions with parentID = main session. Rune treats
+  // those as subagent children and can show their summaries in the main timeline. Such
+  // sessions cannot be detached through the API, so they must be ended and recreated.
+  function isLegacyFast(state) {
+    return !!(state && state.fast && state.independent !== true);
+  }
+
+  function legacyFastMessage() {
+    return "当前快速侧会话是旧版子会话，可能显示在主对话；请先点「结束」后重新开启";
   }
 
   function routedID(props) {
@@ -306,6 +317,20 @@ module.exports = plugin.defineWindow((ctx) => {
       }
     } catch (e) { }
     return null;
+  }
+
+  // A root side session does not inherit its workspace from a parent, so pass the main
+  // session's directory explicitly when creating it.
+  function parentDirectory(parentID) {
+    try {
+      const session = Sessions && Sessions.Get ? Sessions.Get(parentID) : null;
+      if (session && typeof session.directory === "string" && session.directory) return session.directory;
+    } catch (e) { }
+    try {
+      const directory = Composer && typeof Composer.Directory === "function" ? Composer.Directory() : "";
+      if (typeof directory === "string" && directory) return directory;
+    } catch (e) { }
+    return "";
   }
 
   // Follow the main chat's model, before the first prompt and before every later one.
@@ -616,10 +641,14 @@ module.exports = plugin.defineWindow((ctx) => {
       toastError("侧会话正在发送，请稍后再试");
       return false;
     }
+    const state = stateByChild(childID);
+    if (state && isLegacyFast(state)) {
+      toastError(legacyFastMessage());
+      return false;
+    }
     sending = true;
     changed.Fire();
     try {
-      const state = stateByChild(childID);
       if (state) await followModel(state.parentID, childID);
       await api("POST", `/api/session/${Server.EncodeUri(childID)}/prompt`, {
         text: promptOf(value, quotes),
@@ -688,6 +717,12 @@ module.exports = plugin.defineWindow((ctx) => {
         return false;
       }
       if (alive) {
+        if (isLegacyFast(existing)) {
+          try { if (Layout) Layout.OpenPanel("main"); } catch (e) { }
+          scheduleLoad(existing.childID);
+          toastError(legacyFastMessage());
+          return false;
+        }
         if (Layout) Layout.OpenPanel("main");
         if (explicitQuote) addQuote(explicitQuote);
         if (question) await sendToChild(existing.childID, question);
@@ -713,6 +748,7 @@ module.exports = plugin.defineWindow((ctx) => {
         childID,
         forkedAt: Date.now(),
         fast: false,
+        independent: true,
         parentTurnsAtFork: turnsCount(sessionID),
         title: question ? titleFrom(question) : DEFAULT_TITLE,
       });
@@ -770,6 +806,12 @@ module.exports = plugin.defineWindow((ctx) => {
         return false;
       }
       if (alive) {
+        if (isLegacyFast(existing)) {
+          try { if (Layout) Layout.OpenPanel("main"); } catch (e) { }
+          scheduleLoad(existing.childID);
+          toastError(legacyFastMessage());
+          return false;
+        }
         if (Layout) Layout.OpenPanel("main");
         if (explicitQuote) addQuote(explicitQuote);
         if (question) await sendToChild(existing.childID, question);
@@ -789,10 +831,13 @@ module.exports = plugin.defineWindow((ctx) => {
     try {
       const context = await compactContext(sessionID);
       const model = parentModel(sessionID);
+      const directory = parentDirectory(sessionID);
+      // No parentID: a fast side session is an independent archived root, so Rune never
+      // renders it (or its answer) as a subagent card in the main conversation.
       const info = await api("POST", "/api/session", {
-        parentID: sessionID,
         title: question ? titleFrom(question) : "BTW 快速侧会话",
         ...(model ? { model } : {}),
+        ...(directory ? { location: { directory } } : {}),
       });
       childID = info && (info.id || info.sessionID || (info.data && info.data.id));
       if (!childID) throw new Error("创建快速侧会话没有返回会话 ID");
@@ -801,6 +846,7 @@ module.exports = plugin.defineWindow((ctx) => {
         childID,
         forkedAt: Date.now(),
         fast: true,
+        independent: true,
         parentTurnsAtFork: turnsCount(sessionID),
         title: question ? titleFrom(question) : "BTW 快速侧会话",
       });
@@ -1025,6 +1071,12 @@ module.exports = plugin.defineWindow((ctx) => {
         }
         if (alive) {
           try { if (Layout) Layout.OpenPanel("main"); } catch (e) { }
+          if (isLegacyFast(existing)) {
+            scheduleLoad(existing.childID);
+            changed.Fire();
+            toastError(legacyFastMessage());
+            return false;
+          }
           addQuote(value);
           scheduleLoad(existing.childID);
           focusSideComposer(sessionID);
@@ -1189,6 +1241,16 @@ module.exports = plugin.defineWindow((ctx) => {
     ]);
   }
 
+  function legacyFastNotice(sessionID, state) {
+    if (!isLegacyFast(state)) return null;
+    return ui.col({ key: "btw-legacy-fast", w: "full", gap: 6, px: 12, py: 8, fill: "surface-hover" }, [
+      ui.text("旧版快速侧会话可能作为子会话显示在主对话中；请结束旧会话后重新开启。", { size: 11, color: "status-warning", wrap: true }),
+      ui.row({ gap: 6 }, [
+        ui.button({ text: "结束旧会话", variant: "danger", onPress: () => end(sessionID) }),
+      ]),
+    ]);
+  }
+
   function renderPanel(view, props) {
     changed.Version();
     const sessionID = routedID(props);
@@ -1241,6 +1303,7 @@ module.exports = plugin.defineWindow((ctx) => {
           ui.button({ text: "结束", variant: "danger", onPress: () => end(sessionID) }),
         ]),
       ]),
+      legacyFastNotice(sessionID, state),
       ui.divider(),
       messagesNode(sessionID, state),
       ui.divider(),
